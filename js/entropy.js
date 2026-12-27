@@ -54,6 +54,26 @@ export function entropy(codes, block, indices = null) {
   return Math.max(0, (Math.log2(total) - sum / total) / MAX_BITS[block]);
 }
 
+/**
+ * Negentropy: how far entropy is below its maximum of 1 bit per cell. It splits
+ * exactly into order from density (cells are mostly dead, or mostly alive) and
+ * order from arrangement (cells depend on their neighbours).
+ */
+export function negentropy(codes, block, indices = null) {
+  const total = 1 - entropy(codes, block, indices);
+  const size = indices ? indices.length : codes.length;
+  if (!size) return { total: 0, density: 0, arrangement: 0 };
+  const bits = block === 1 ? 1 : 4;
+  let alive = 0;
+  for (let n = 0; n < size; n++) {
+    for (let code = codes[indices ? indices[n] : n]; code; code >>= 1) alive += code & 1;
+  }
+  const p = alive / (size * bits);
+  const single = p && p < 1 ? -p * Math.log2(p) - (1 - p) * Math.log2(1 - p) : 0;
+  const density = 1 - single;
+  return { total, density, arrangement: Math.max(0, total - density) };
+}
+
 /** Entropy in a square window of the given radius around every cell. */
 export function entropyMap(codes, width, height, block, radius, out = new Float32Array(codes.length)) {
   const size = 2 * radius + 1;

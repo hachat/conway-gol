@@ -112,3 +112,54 @@ export function rectangle(x0, y0, x1, y1, width) {
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) indices.push(y * width + x);
   return Int32Array.from(indices);
 }
+
+/** Marks a region's cells in a mask, for quick membership checks. */
+export function maskOf(indices, size) {
+  const mask = new Uint8Array(size);
+  for (const i of indices) mask[i] = 1;
+  return mask;
+}
+
+/**
+ * Nests regions by containment: a region's parent is the smallest other region
+ * that holds all of its cells. Each region needs `indices` and `member`, and
+ * gets `parent` (null at the top) and `depth`. Of two equal regions, the
+ * earlier one is the parent.
+ */
+export function nest(regions) {
+  const order = new Map(regions.map((r, i) => [r, i]));
+  const sorted = [...regions].sort((a, b) => b.indices.length - a.indices.length || order.get(a) - order.get(b));
+  sorted.forEach((region, i) => {
+    region.parent = null;
+    region.depth = 0;
+    for (let k = i - 1; k >= 0; k--) {
+      const { member } = sorted[k];
+      if (!region.indices.every((cell) => member[cell])) continue;
+      region.parent = sorted[k];
+      region.depth = sorted[k].depth + 1;
+      break;
+    }
+  });
+}
+
+/** Cuts a region into four at the middle of its bounding box. */
+export function quarters(indices, width) {
+  let [x0, y0, x1, y1] = [Infinity, Infinity, -1, -1];
+  for (const i of indices) {
+    const x = i % width;
+    const y = (i - x) / width;
+    x0 = Math.min(x0, x);
+    x1 = Math.max(x1, x);
+    y0 = Math.min(y0, y);
+    y1 = Math.max(y1, y);
+  }
+  const mx = (x0 + x1 + 1) / 2;
+  const my = (y0 + y1 + 1) / 2;
+  const parts = [[], [], [], []];
+  for (const i of indices) {
+    const x = i % width;
+    const y = (i - x) / width;
+    parts[(y >= my ? 2 : 0) + (x >= mx ? 1 : 0)].push(i);
+  }
+  return parts.filter((part) => part.length >= 9).map((part) => Int32Array.from(part));
+}

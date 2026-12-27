@@ -3,6 +3,7 @@
 import { Life, makeRandom, scatter } from './engine.js';
 import { PATTERNS, decode, fillSoup, orient, stamp } from './patterns.js';
 import { blockCodes, entropy, LAG } from './entropy.js';
+import { TransferEntropy, boundaryFlow, boundaryOf, HISTORY } from './flow.js';
 import { rectangle } from './segment.js';
 
 const seedFor = (config, run, stream) =>
@@ -40,7 +41,8 @@ export const hasClicks = (config) => config.clicks.points > 0 && config.clicks.s
 
 /**
  * Runs one starting condition twice: once with the clicks and once untouched.
- * Returns the entropy inside the probe at every generation of both.
+ * Returns the entropy inside the probe at every generation of both, and the
+ * information that entered and left it during the step into each generation.
  */
 export function simulateRun(config, run) {
   const { size, generations, block, probe } = config;
@@ -52,23 +54,42 @@ export function simulateRun(config, run) {
   life.cells.set(startingCells(config, run));
   const clicked = new Float32Array(generations + 1);
   const untouched = new Float32Array(generations + 1);
+  const boundary = boundaryOf(indices, size, size);
+  const makeFlow = () => ({ entering: new Float32Array(generations + 1).fill(NaN), leaving: new Float32Array(generations + 1).fill(NaN) });
+  const flow = makeFlow();
+  const untouchedFlow = makeFlow();
+  const advance = (automaton, transfer, into, g) => {
+    automaton.step();
+    transfer.observe(automaton.next, automaton.cells); // next still holds the previous generation
+    const crossed = boundaryFlow(transfer, boundary);
+    if (!crossed) return;
+    into.entering[g] = crossed.entering;
+    into.leaving[g] = crossed.leaving;
+  };
+  const transfer = new TransferEntropy(size, size);
+  let twinTransfer = null;
   const fork = hasClicks(config) ? config.clicks.generation : Infinity;
 
   let twin = null;
   for (let g = 0; g <= generations; g++) {
     if (g) {
-      life.step();
-      if (twin) twin.step();
+      advance(life, transfer, flow, g);
+      if (twin) advance(twin, twinTransfer, untouchedFlow, g);
     }
     if (g === fork) {
       twin = new Life(size, size, config.rule);
       twin.cells.set(life.cells);
+      twinTransfer = transfer.copy();
       applyClicks(config, run, life.cells);
     }
     clicked[g] = measure(life);
     untouched[g] = twin ? measure(twin) : clicked[g];
+    if (!twin || g === fork) {
+      untouchedFlow.entering[g] = flow.entering[g];
+      untouchedFlow.leaving[g] = flow.leaving[g];
+    }
   }
-  return { run, clicked, untouched };
+  return { run, clicked, untouched, flow, untouchedFlow };
 }
 
 export function quantile(sorted, q) {
@@ -110,22 +131,49 @@ export function summarise(config, runs, threshold) {
   }
   for (const f of fell) everFell += f;
 
+  // Mean flow over the last LAG generations, averaged over the runs.
+  const meanFlow = (pick) => {
+    const mean = make();
+    for (let g = LAG + HISTORY - 1; g < length; g++) {
+      let sum = 0;
+      for (const r of runs) {
+        const values = pick(r);
+        for (let k = 0; k < LAG; k++) sum += values[g - k];
+      }
+      mean[g] = sum / (LAG * runs.length);
+    }
+    return mean;
+  };
+  const entering = meanFlow((r) => r.flow.entering);
+  const leaving = meanFlow((r) => r.flow.leaving);
+
   let effect = null;
+  let netEffect = null;
   let lowered = null;
   if (hasClicks(config)) {
     const from = config.clicks.generation;
     const to = Math.min(length, from + 50);
     let total = 0;
     let below = 0;
+    let net = 0;
     for (const r of runs) {
       let difference = 0;
       for (let g = from; g < to; g++) difference += r.clicked[g] - r.untouched[g];
       difference /= to - from;
+      let count = 0;
+      let change = 0;
+      for (let g = from + 1; g < to; g++) {
+        if (Number.isNaN(r.flow.entering[g])) continue;
+        change += r.flow.entering[g] - r.flow.leaving[g] - r.untouchedFlow.entering[g] + r.untouchedFlow.leaving[g];
+        count++;
+      }
+      net += count ? change / count : 0;
       total += difference;
       if (difference < 0) below++;
     }
     effect = total / runs.length;
     lowered = below / runs.length;
+    netEffect = net / runs.length;
   }
-  return { ...out, deepest, everFell: everFell / runs.length, effect, lowered };
+  return { ...out, deepest, everFell: everFell / runs.length, effect, lowered, entering, leaving, netEffect };
 }

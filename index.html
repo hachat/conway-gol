@@ -81,19 +81,35 @@
         <label>Find regions by <select id="segment-method"><option value="clusters">Clusters of live cells</option><option value="entropy">High local entropy</option></select></label>
         <div class="bar"><button id="segment">Find regions</button><button id="clear-regions">Remove all</button></div>
         <label class="check"><input id="follow" type="checkbox"> Follow found regions as they move</label>
+        <label class="check"><input id="arrows" type="checkbox" checked> Show information flow arrows</label>
+        <p id="region-message" class="error" role="status"></p>
         <ul id="regions"></ul>
+        <div class="bar" id="region-actions" hidden><button id="split-region"></button><button id="remove-region"></button></div>
+        <p class="hint">Regions nest. Drag inside one to add a level, or drag around several to group them. Pick a row to see that level, split it or remove it.</p>
+        <p class="hint">In and out are bits crossing the boundary per generation, averaged over the last 12.</p>
       </fieldset>
     </aside>
     <section class="results" aria-label="Metrics">
       <div class="tiles" id="tiles"></div>
       <figure class="card">
         <figcaption>
-          <h2>Entropy over time</h2>
-          <p>Bits per cell. Red bars show when entropy was lower than 12 generations earlier.</p>
+          <h2>Entropy and negentropy over time</h2>
+          <p id="level"></p>
+          <p>Bits per cell. Red bars show when entropy was lower, so negentropy was higher, than 12 generations earlier.</p>
         </figcaption>
         <div class="legend" id="timeline-legend"></div>
+        <label class="inline">Plot <select id="quantity"><option value="entropy">Entropy</option><option value="negentropy">Negentropy</option></select></label>
         <canvas id="timeline" class="chart" role="img" aria-label="Entropy over time for the whole board and each region"></canvas>
         <div class="bar"><button id="export-timeline">Download CSV</button></div>
+      </figure>
+      <figure class="card">
+        <figcaption>
+          <h2>Information crossing each boundary</h2>
+          <p>Net bits per generation, averaged over 12. Above zero, more flows into the region than out.</p>
+        </figcaption>
+        <p id="flow-empty" class="hint">Drag a region on the board to measure what crosses its boundary.</p>
+        <div class="legend" id="flow-legend"></div>
+        <canvas id="flow-chart" class="chart short" role="img" aria-label="Net information flow into each region over time" hidden></canvas>
       </figure>
     </section>
   </div>
@@ -149,8 +165,14 @@
         <div class="tiles" id="lab-tiles"></div>
         <figure class="card">
           <figcaption><h2>Local entropy across all runs</h2><p>Bits per cell inside the measured region. The band holds the middle 80% of runs.</p></figcaption>
+          <label class="inline">Plot <select id="lab-quantity"><option value="entropy">Entropy</option><option value="negentropy">Negentropy</option></select></label>
           <div class="legend" id="lab-legend"></div>
           <canvas id="lab-lines" class="chart" role="img" aria-label="Median local entropy across runs"></canvas>
+        </figure>
+        <figure class="card">
+          <figcaption><h2>Information crossing the region's boundary</h2><p>Average bits per generation over all runs, smoothed over 12 generations.</p></figcaption>
+          <div class="legend" id="lab-flow-legend"></div>
+          <canvas id="lab-flow" class="chart short" role="img" aria-label="Average information flow in and out of the measured region"></canvas>
         </figure>
         <figure class="card">
           <figcaption><h2>Runs where entropy is falling</h2><p>Share of runs whose local entropy is lower than 12 generations earlier by more than the threshold set on the Board tab.</p></figcaption>
@@ -170,7 +192,10 @@
 <footer>
   <details>
     <summary>What the entropy numbers mean</summary>
-    <p>Shannon entropy measures how varied the cells are. 0 means every block looks the same, and 1 means all blocks are equally likely. It can't be below zero, so this page marks two related quantities that can.</p>
+    <p>Shannon entropy measures how varied the cells are. 0 means every block looks the same, and 1 means all blocks are equally likely. It can't be below zero, so this page marks two related quantities that can. Both are separate from negentropy.</p>
+    <p><strong>Negentropy</strong> is the maximum entropy minus the actual entropy, so it measures order and is never below zero. It has two parts: order from density, because most cells are dead, and order from arrangement, because cells depend on their neighbours. It belongs to a whole region, not to its boundary.</p>
+    <p><strong>Information flow</strong> is measured at the boundary. It uses <a href="https://arxiv.org/abs/0809.3275">transfer entropy</a>: how much a cell just outside helps predict the next state of a cell just inside, beyond what that cell's own last six states already tell you. Outflow is the reverse. Totals add up pairs of cells, so shared information is counted more than once, and misleading pairs count as negative. They don't balance the change in negentropy, because the rules also erase information inside the region.</p>
+    <p>Clusters found automatically are outlined with an empty margin, so little crosses their boundary until something moves through it. Drawn regions show flow best.</p>
     <p><strong>Change in entropy</strong> compares each place with itself 12 generations earlier. It is negative where the pattern is becoming more ordered.</p>
     <p><strong>Information storage</strong> asks how well a cell's last four states predict its next one. It is negative where that past was misleading, which often happens at the edges of moving patterns. It follows <a href="https://arxiv.org/abs/0811.2690">Lizier, Prokopenko and Zomaya</a>.</p>
     <p>Small regions read slightly low, because a few cells can't show all 16 kinds of 2 × 2 block evenly. When a followed region changes shape, that also changes its entropy.</p>

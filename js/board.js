@@ -2,13 +2,17 @@
 
 import { Life, RULES, makeRandom, parseRule, scatter } from './engine.js';
 import { PATTERNS, SOUPS, decode, fillSoup, stamp } from './patterns.js';
-import { ChangeMap, InformationStorage, LAG, blockCodes, entropy, entropyMap } from './entropy.js';
-import { matchRegions, rectangle, segmentClusters, segmentEntropy } from './segment.js';
-import { LineChart, colours, download, diverging, legend, mix, onThemeChange, prepare, rgb, scale, signed, tiles } from './charts.js';
+import { ChangeMap, InformationStorage, LAG, blockCodes, entropy, entropyMap, negentropy } from './entropy.js';
+import { TransferEntropy, boundaryFlow, boundaryOf } from './flow.js';
+import { maskOf, matchRegions, nest, quarters, rectangle, segmentClusters, segmentEntropy } from './segment.js';
+import { LineChart, colours, download, diverging, legend, mix, onThemeChange, prepare, rgb, roundUp, scale, signed, smooth, tiles } from './charts.js';
 
 const $ = (id) => document.getElementById(id);
-const MAX_FOUND = 5; // leaves one of the six regions free for drawing
+const MAX_CHILDREN = 6; // one per series colour, inside each region and at the top level
+const MAX_FOUND = 5; // leaves one free for drawing
+const MAX_REGIONS = 60;
 const KEEP = 5000; // generations kept for the CSV
+const SERIES = ['values', 'entering', 'leaving']; // kept for every region
 const SHOWN = 600; // generations drawn on the chart
 
 export function fillRules(select, custom) {
@@ -28,9 +32,11 @@ export function createBoard() {
   const canvas = $('board');
   const pixels = document.createElement('canvas');
   const chart = new LineChart($('timeline'));
+  const flowChart = new LineChart($('flow-chart'));
   const state = {
     life: null, codes: null, map: null, change: null, storage: null,
-    regions: [], global: [], first: 0, events: [], planned: null,
+    regions: [], focus: null, // the region whose level is shown, or null for the whole board
+    global: [], first: 0, events: [], planned: null,
     playing: false, drag: null, pointer: null, opened: null,
   };
 
@@ -52,7 +58,10 @@ export function createBoard() {
     state.map = new Float32Array(size);
     state.change = new ChangeMap(size);
     state.storage = new InformationStorage(size);
+    state.transfer = new TransferEntropy(width, height);
+    state.trace = new Float32Array(size); // recent flow, positive where it enters a region
     state.regions = [];
+    state.focus = null;
     pixels.width = width;
     pixels.height = height;
     canvas.style.aspectRatio = `${width} / ${height}`;
@@ -64,10 +73,16 @@ export function createBoard() {
     state.global = [];
     state.first = 0;
     state.events = [];
-    for (const region of state.regions) region.values = [];
+    clearSeries();
     state.change.reset();
     state.storage.reset();
+    state.transfer.reset();
     record();
+  }
+
+  function clearSeries() {
+    for (const region of state.regions) for (const name of SERIES) region[name] = [];
+    state.trace.fill(0);
   }
 
   function restart() {
@@ -84,7 +99,7 @@ export function createBoard() {
       const pattern = decode(PATTERNS.find((p) => p.id === id).rle);
       stamp(life.cells, life.width, life.height, pattern, life.width >> 1, life.height >> 1);
     }
-    state.regions = state.regions.filter((r) => !r.found);
+    removeRegions((r) => r.found);
     beginHistory();
     listRegions();
     render();
@@ -98,7 +113,7 @@ export function createBoard() {
     state.life.cells.set(run.cells);
     state.planned = run.clicks;
     const { x0, y0, x1, y1 } = run.probe;
-    addRegion(rectangle(x0, y0, x1, y1, run.size), false);
+    addRegion(rectangle(x0, y0, x1, y1, run.size));
     $('rule').value = run.rule;
     $('custom-rule-row').hidden = true;
     $('block').value = run.block;
@@ -130,13 +145,17 @@ export function createBoard() {
     state.storage.push(state.life.cells);
     state.global.push(entropy(state.codes, block()));
     for (const region of state.regions) {
-      while (region.values.length < state.global.length - 1) region.values.push(NaN);
+      for (const name of SERIES) while (region[name].length < state.global.length - 1) region[name].push(NaN);
       region.values.push(entropy(state.codes, block(), region.indices));
+      const { flow } = region;
+      region.flow = null;
+      region.entering.push(flow ? flow.entering : NaN);
+      region.leaving.push(flow ? flow.leaving : NaN);
     }
     if (state.global.length > KEEP) {
       state.global.shift();
       state.first++;
-      for (const region of state.regions) region.values.shift();
+      for (const region of state.regions) for (const name of SERIES) region[name].shift();
     }
   }
 
@@ -148,89 +167,205 @@ export function createBoard() {
     for (const region of state.regions) region.values[at] = entropy(state.codes, block(), region.indices);
   }
 
+  /** Works out what crossed each region's boundary in the last step. */
+  function measureFlow() {
+    const { life, transfer, trace, regions } = state;
+    transfer.observe(life.next, life.cells); // life.next still holds the previous generation
+    for (let i = 0; i < trace.length; i++) trace[i] *= 0.9;
+    for (const region of regions) {
+      region.flow = boundaryFlow(transfer, region.boundary, (i, bits, enters) => {
+        trace[i] += enters ? bits : -bits;
+      });
+    }
+  }
+
   function step() {
     state.life.step();
+    measureFlow();
     const { planned, life } = state;
     if (planned && planned.generation === life.generation) {
       planned.apply(life.cells);
       state.events.push({ at: life.generation, label: 'Clicks' });
     }
-    if ($('follow').checked && life.generation % 4 === 0 && state.regions.some((r) => r.found)) findRegions(false);
+    if ($('follow').checked && life.generation % 4 === 0 && state.regions.some((r) => r.found)) followRegions();
     record();
   }
 
   // ---------- regions ----------
 
-  function addRegion(indices, found) {
-    const slot = [0, 1, 2, 3, 4, 5].find((s) => !state.regions.some((r) => r.slot === s));
-    if (slot === undefined) return null;
-    const region = { slot, name: 'ABCDEF'[slot], indices, found, values: new Array(state.global.length).fill(NaN) };
-    state.regions.push(region);
-    state.regions.sort((a, b) => a.slot - b.slot);
-    return region;
+  const childrenOf = (parent) => state.regions.filter((r) => r.parent === parent).sort((a, b) => a.slot - b.slot);
+  const colourOf = (region) => colours().regions[region.slot] || colours()['ink-2'];
+
+  /** Regions in tree order, each parent followed by what it contains. */
+  function inOrder(parent = null) {
+    return childrenOf(parent).flatMap((region) => [region, ...inOrder(region)]);
   }
 
-  /** Updates found regions. New ones join only when `add` is set. */
-  function findRegions(add) {
-    const { life } = state;
-    const { width, height } = life;
-    let areas;
-    if ($('segment-method').value === 'clusters') areas = segmentClusters(life.cells, width, height);
-    else {
-      measure();
-      areas = segmentEntropy(state.map, width, height);
+  /** Works out nesting, then gives each region a colour slot and a path name. */
+  function arrange() {
+    const before = new Map(state.regions.map((r) => [r, r.parent]));
+    nest(state.regions);
+    for (const region of state.regions) if (before.get(region) !== region.parent) region.slot = undefined;
+    for (const region of state.regions) {
+      if (region.slot !== undefined) continue;
+      const taken = state.regions.filter((r) => r.parent === region.parent).map((r) => r.slot);
+      region.slot = 0;
+      while (taken.includes(region.slot)) region.slot++;
     }
-    const drawn = state.regions.filter((r) => !r.found);
-    const earlier = state.regions.filter((r) => r.found);
+    for (const region of inOrder()) {
+      region.name = region.parent
+        ? `${region.parent.name}.${region.slot + 1}`
+        : String.fromCharCode(65 + (region.slot % 26));
+    }
+    if (!state.regions.includes(state.focus)) state.focus = null;
+  }
+
+  /** Adds a region, or returns a message that says why it can't. */
+  function addRegion(indices, options = {}) {
+    if (state.regions.length >= MAX_REGIONS) return `There are already ${MAX_REGIONS} regions. Remove some first.`;
+    const region = { found: false, scope: null, flow: null, ...options };
+    for (const name of SERIES) region[name] = new Array(state.global.length).fill(NaN);
+    setArea(region, indices);
+    state.regions.push(region);
+    arrange();
+    if (childrenOf(region.parent).length > MAX_CHILDREN) {
+      const where = region.parent ? `Region ${region.parent.name}` : 'The board';
+      state.regions.pop();
+      arrange();
+      return `${where} already has ${MAX_CHILDREN} regions directly inside it. Remove one, or draw inside one of them.`;
+    }
+    return null;
+  }
+
+  function setArea(region, indices) {
+    const { width, height } = state.life;
+    region.indices = indices;
+    region.member = maskOf(indices, width * height);
+    region.boundary = boundaryOf(indices, width, height);
+  }
+
+  function removeRegions(test) {
+    state.regions = state.regions.filter((r) => !test(r));
+    for (const r of state.regions) if (r.scope && !state.regions.includes(r.scope)) r.found = false;
+    arrange();
+  }
+
+  /** Finds areas inside a region, or on the whole board when it is null. */
+  function areasIn(scope) {
+    const { cells, width, height } = state.life;
+    const within = (values) => (scope ? values.map((v, i) => (scope.member[i] ? v : 0)) : values);
+    if ($('segment-method').value !== 'clusters') {
+      measure();
+      return segmentEntropy(within(state.map), width, height)
+        .filter((area) => !scope || area.length < scope.indices.length);
+    }
+    const areas = segmentClusters(within(cells), width, height);
+    if (!scope) return areas;
+    return areas.map((area) => area.filter((i) => scope.member[i]))
+      .filter((area) => area.length < scope.indices.length);
+  }
+
+  /** Updates the regions found inside `scope`. New ones join only when `add` is set. */
+  function findRegions(scope, add) {
+    const earlier = state.regions.filter((r) => r.found && r.scope === scope);
     // Earlier regions get first claim on their areas, then the largest areas fill the gaps.
-    const matched = matchRegions(earlier, areas, width * height);
-    state.regions = drawn;
+    const matched = matchRegions(earlier, areasIn(scope), state.life.cells.length);
+    const kept = new Set();
     for (const { region, area } of matched) {
       if (!region) continue;
-      region.indices = area;
-      state.regions.push(region);
+      setArea(region, area);
+      kept.add(region);
     }
+    removeRegions((r) => earlier.includes(r) && !kept.has(r));
+    let count = kept.size;
+    if (add) count = Math.max(count, childrenOf(scope).length);
     for (const { region, area } of add ? matched : []) {
-      if (!region && state.regions.length < MAX_FOUND) addRegion(area, true);
+      if (region || count >= MAX_FOUND) continue;
+      if (addRegion(area, { found: true, scope })) break;
+      count++;
     }
-    state.regions.sort((a, b) => a.slot - b.slot);
     listRegions();
+    return count;
+  }
+
+  function followRegions() {
+    const scopes = new Set(state.regions.filter((r) => r.found).map((r) => r.scope));
+    for (const scope of [...scopes].sort((a, b) => (a ? a.depth + 1 : 0) - (b ? b.depth + 1 : 0))) {
+      if (!scope || state.regions.includes(scope)) findRegions(scope, false);
+    }
+  }
+
+  function split(region) {
+    const parts = quarters(region.indices, state.life.width);
+    let problem = parts.length < 2 ? `Region ${region.name} is too small to split.` : null;
+    if (!problem && childrenOf(region).length + parts.length > MAX_CHILDREN) {
+      problem = `Region ${region.name} already has regions inside it. Remove some before you split it.`;
+    }
+    for (const part of problem ? [] : parts) problem = addRegion(part) || problem;
+    refresh();
+    listRegions();
+    render();
+    $('region-message').textContent = problem || '';
   }
 
   function listRegions() {
-    const items = state.regions.map((region) => {
+    const { focus } = state;
+    const c = colours();
+    const row = (region) => {
       const item = document.createElement('li');
+      const pick = document.createElement('button');
+      pick.className = 'pick';
+      pick.style.paddingLeft = `${6 + (region ? region.depth + 1 : 0) * 12}px`;
+      pick.setAttribute('aria-pressed', focus === region);
       const key = document.createElement('i');
       key.className = 'key box';
-      key.style.background = colours().regions[region.slot];
-      const name = document.createElement('span');
-      name.textContent = `${region.name} · ${region.indices.length.toLocaleString('en')} cells`;
-      region.output = document.createElement('span');
-      const remove = document.createElement('button');
-      remove.textContent = 'Remove';
-      remove.setAttribute('aria-label', `Remove region ${region.name}`);
-      remove.onclick = () => {
-        state.regions = state.regions.filter((r) => r !== region);
+      key.style.background = region ? colourOf(region) : c.ink;
+      pick.append(key, region ? region.name : 'Whole board');
+      if (region) pick.title = `${region.indices.length.toLocaleString('en')} cells`;
+      pick.onclick = () => {
+        state.focus = region;
         listRegions();
         render();
       };
-      item.append(key, name, region.output, remove);
+      const outputs = [0, 1, 2].map(() => document.createElement('span'));
+      item.append(pick, ...outputs);
+      if (!region) {
+        state.rootOutputs = outputs;
+        return item;
+      }
+      region.outputs = outputs;
       return item;
-    });
-    if (!items.length) {
-      const item = document.createElement('li');
-      item.className = 'hint';
-      item.style.display = 'block';
-      item.textContent = 'None yet. Drag one on the board, or find them automatically.';
-      items.push(item);
+    };
+    const head = document.createElement('li');
+    head.className = 'head';
+    for (const text of ['Region', 'Negentropy', 'In', 'Out']) {
+      const cell = document.createElement('span');
+      cell.textContent = text;
+      head.append(cell);
     }
-    $('regions').replaceChildren(...items);
-    const c = colours();
-    legend($('timeline-legend'), [
-      { name: 'Whole board', colour: c.ink },
-      ...state.regions.map((r) => ({ name: `Region ${r.name}`, colour: c.regions[r.slot] })),
-      { name: 'Entropy falling', colour: c.neg, box: true },
-    ]);
+    // Rebuilding the list would drop keyboard focus, so put it back on the same row.
+    const active = $('regions').contains(document.activeElement)
+      ? [...$('regions').querySelectorAll('.pick')].indexOf(document.activeElement) : -1;
+    $('regions').replaceChildren(head, row(null), ...inOrder().map(row));
+    if (active >= 0) $('regions').querySelectorAll('.pick')[active]?.focus();
+
+    const shown = childrenOf(focus);
+    $('region-actions').hidden = !focus;
+    if (focus) {
+      $('split-region').textContent = `Split ${focus.name} into four`;
+      $('remove-region').textContent = `Remove ${focus.name}`;
+    }
+    $('region-message').textContent = '';
+    $('segment').textContent = focus ? `Find inside ${focus.name}` : 'Find regions';
+    $('level').textContent = focus
+      ? `Showing region ${focus.name}${shown.length ? ' and the regions directly inside it' : ''}.`
+      : `Showing the whole board${shown.length ? ' and its top-level regions' : ''}.`;
+    $('flow-empty').hidden = state.regions.length > 0;
+    $('flow-chart').hidden = !state.regions.length;
+    const items = shown.map((r) => ({ name: `Region ${r.name}`, colour: colourOf(r) }));
+    const top = { name: focus ? `Region ${focus.name}` : 'Whole board', colour: c.ink };
+    legend($('flow-legend'), focus ? [top, ...items] : items);
+    legend($('timeline-legend'), [top, ...items, { name: 'Entropy falling', colour: c.neg, box: true }]);
   }
 
   // ---------- drawing ----------
@@ -279,14 +414,14 @@ export function createBoard() {
     ctx.putImageData(image, 0, 0);
   }
 
-  /** Traces the border of a set of cells. */
-  function outline(ctx, inside, unit, inset = 0) {
+  /** Traces the border of a set of cells. `list` holds every cell that may be inside. */
+  function outline(ctx, list, inside, unit, inset = 0) {
     const { width, height } = state.life;
     ctx.beginPath();
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const i = y * width + x;
-        if (!inside(i)) continue;
+    for (const i of list) {
+      if (inside(i)) {
+        const x = i % width;
+        const y = (i - x) / width;
         const l = x * unit + inset;
         const t = y * unit + inset;
         const r = (x + 1) * unit - inset;
@@ -298,6 +433,60 @@ export function createBoard() {
       }
     }
     ctx.stroke();
+  }
+
+  /** Draws an arrow for each stretch of boundary, pointing the way that more information goes. */
+  function drawArrows(ctx, region, unit) {
+    const { life, trace } = state;
+    const stretch = Math.max(5, Math.round(life.width / 22));
+    const groups = new Map();
+    const collect = (list, isInside) => {
+      for (const { i, sources, nx, ny } of list) {
+        // Both sides of the edge group by the inside cell, so they share an arrow.
+        const at = isInside ? i : sources[0];
+        const x = i % life.width;
+        const y = (i - x) / life.width;
+        const side = Math.abs(nx) > Math.abs(ny) ? (nx > 0 ? 'e' : 'w') : (ny > 0 ? 's' : 'n');
+        const key = `${side}${Math.floor((at % life.width) / stretch)},${Math.floor(at / life.width / stretch)}`;
+        const group = groups.get(key) || { x: 0, y: 0, nx: 0, ny: 0, count: 0, net: 0 };
+        group.x += x + 0.5;
+        group.y += y + 0.5;
+        group.nx += nx;
+        group.ny += ny;
+        group.count++;
+        group.net += trace[i];
+        groups.set(key, group);
+      }
+    };
+    collect(region.boundary.inside, true);
+    collect(region.boundary.outside, false);
+    const c = colours();
+    for (const { x, y, nx, ny, count, net } of groups.values()) {
+      const size = Math.hypot(nx, ny);
+      if (Math.abs(net) < 3 || size < 1e-6) continue;
+      const length = Math.min(30, 10 + Math.abs(net) * 0.4);
+      const sign = net > 0 ? 1 : -1;
+      const dx = (sign * nx) / size;
+      const dy = (sign * ny) / size;
+      const cx = (x / count) * unit;
+      const cy = (y / count) * unit;
+      const tip = [cx + (dx * length) / 2, cy + (dy * length) / 2];
+      ctx.beginPath();
+      ctx.moveTo(cx - (dx * length) / 2, cy - (dy * length) / 2);
+      ctx.lineTo(...tip);
+      ctx.moveTo(tip[0] - 6 * dx + 5 * dy, tip[1] - 6 * dy - 5 * dx);
+      ctx.lineTo(...tip);
+      ctx.lineTo(tip[0] - 6 * dx - 5 * dy, tip[1] - 6 * dy + 5 * dx);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = c.surface;
+      ctx.lineWidth = 6;
+      ctx.stroke();
+      ctx.strokeStyle = c.arrow;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+    ctx.lineCap = 'butt';
   }
 
   function drawBoard() {
@@ -315,34 +504,42 @@ export function createBoard() {
     if (negative) {
       ctx.strokeStyle = c.neg;
       ctx.lineWidth = 1.5;
-      outline(ctx, negative, unit);
+      outline(ctx, life.cells.keys(), negative, unit);
     }
+    // The level in focus is drawn strongly, and the rest of the tree faintly.
+    const { focus } = state;
+    const regions = [...(focus ? [focus] : []), ...childrenOf(focus)];
     for (const region of state.regions) {
-      const member = new Uint8Array(life.cells.length);
-      let top = Infinity;
-      for (const i of region.indices) {
-        member[i] = 1;
-        if (i < top) top = i;
-      }
-      const inside = (i) => member[i];
+      if (regions.includes(region)) continue;
+      ctx.strokeStyle = c['ink-2'];
+      ctx.lineWidth = 1;
+      outline(ctx, region.indices, (i) => region.member[i], unit, 1);
+    }
+    for (const region of regions) {
+      const inside = (i) => region.member[i];
+      const colour = region === focus ? c.ink : colourOf(region);
       ctx.strokeStyle = c.surface;
       ctx.lineWidth = 4;
-      outline(ctx, inside, unit, 1);
-      ctx.strokeStyle = c.regions[region.slot];
+      outline(ctx, region.indices, inside, unit, 1);
+      ctx.strokeStyle = colour;
       ctx.lineWidth = 2;
-      outline(ctx, inside, unit, 1);
-      const x = (top % life.width) * unit;
-      const y = Math.floor(top / life.width) * unit;
-      const labelY = y >= 18 ? y - 18 : y;
-      ctx.fillStyle = c.surface;
-      ctx.fillRect(x, labelY, 18, 18);
-      ctx.fillStyle = c.regions[region.slot];
-      ctx.fillRect(x, labelY, 3, 18);
-      ctx.fillStyle = c.ink;
+      outline(ctx, region.indices, inside, unit, 1);
       ctx.font = '600 13px system-ui, sans-serif';
       ctx.textBaseline = 'middle';
+      const top = region.indices[0];
+      const w = ctx.measureText(region.name).width + 10;
+      const x = Math.min((top % life.width) * unit, width - w);
+      const y = Math.floor(top / life.width) * unit;
+      // Names sit above their region, but inside it when the parent's name is there.
+      const labelY = y >= 18 && !(focus && region !== focus) ? y - 18 : y + 2;
+      ctx.fillStyle = c.surface;
+      ctx.fillRect(x, labelY, w, 18);
+      ctx.fillStyle = colour;
+      ctx.fillRect(x, labelY, 3, 18);
+      ctx.fillStyle = c.ink;
       ctx.fillText(region.name, x + 6, labelY + 9.5);
     }
+    if ($('arrows').checked) for (const region of regions) drawArrows(ctx, region, unit);
     const { drag, pointer } = state;
     ctx.strokeStyle = c.accent;
     ctx.lineWidth = 2;
@@ -357,7 +554,9 @@ export function createBoard() {
   }
 
   function drawMetrics() {
-    const { life, global, regions } = state;
+    const { life, global, regions, focus } = state;
+    const shownRegions = [...(focus ? [focus] : []), ...childrenOf(focus).slice(0, MAX_CHILDREN)];
+    const paint = (r) => (r === focus ? colours().ink : colourOf(r));
     const c = colours();
     const last = global.length - 1;
     const changeAt = (values, i) => (i >= LAG ? values[i] - values[i - LAG] : NaN);
@@ -368,35 +567,63 @@ export function createBoard() {
     if (negative) for (let i = 0; i < life.cells.length; i++) if (negative(i)) marked++;
     const lowest = negative ? (kind === 'storage' ? state.storage.values : state.change.change).reduce((a, b) => Math.min(a, b), 0) : 0;
     const population = life.population();
+    const order = negentropy(state.codes, block());
     tiles($('tiles'), [
       { label: 'Generation', value: life.generation.toLocaleString('en') },
       { label: 'Live cells', value: population.toLocaleString('en'), note: `${((100 * population) / life.cells.length).toFixed(1)}% of the board` },
       { label: 'Global entropy', value: global[last].toFixed(3), note: 'bits per cell' },
-      { label: 'Global change', value: Number.isNaN(now) ? '–' : signed(now), note: `over ${LAG} generations` },
+      { label: 'Global negentropy', value: order.total.toFixed(3), note: `${order.density.toFixed(3)} density + ${order.arrangement.toFixed(3)} arrangement` },
+      { label: 'Entropy change', value: Number.isNaN(now) ? '–' : signed(now), note: `over ${LAG} generations` },
       {
         label: kind === 'storage' ? 'Board with negative storage' : 'Board with falling entropy',
         value: negative ? `${((100 * marked) / life.cells.length).toFixed(1)}%` : '–',
         note: negative ? `lowest local value ${signed(lowest)}` : `needs ${kind === 'storage' ? InformationStorage.HISTORY : LAG} generations`,
       },
     ]);
+    if (state.rootOutputs) {
+      state.rootOutputs[0].textContent = order.total.toFixed(3);
+    }
     for (const region of regions) {
-      if (region.output) region.output.textContent = region.values[last] >= 0 ? region.values[last].toFixed(3) : '';
+      if (!region.outputs) continue;
+      const recent = (name) => smooth(region[name].slice(-LAG), LAG).pop();
+      const shown = [1 - region.values[last], recent('entering'), recent('leaving')];
+      region.outputs.forEach((output, i) => {
+        output.textContent = Number.isFinite(shown[i]) ? shown[i].toFixed(i ? 1 : 3) : '–';
+      });
     }
 
     const skip = Math.max(0, global.length - SHOWN);
     const tracks = [
-      { name: 'Whole board', short: 'All', colour: c.ink, values: global },
-      ...regions.map((r) => ({ name: `Region ${r.name}`, short: r.name, colour: c.regions[r.slot], values: r.values })),
+      ...(focus ? [] : [{ name: 'Whole board', short: 'All', colour: c.ink, values: global }]),
+      ...shownRegions.map((r) => ({ name: `Region ${r.name}`, short: r.name, colour: paint(r), values: r.values })),
     ];
     chart.set({
       from: state.first + skip,
       max: 1,
-      series: tracks.map((t) => ({ ...t, values: t.values.slice(skip) })),
+      series: tracks.map((t) => ({
+        ...t, values: t.values.slice(skip).map((v) => ($('quantity').value === 'negentropy' ? 1 - v : v)),
+      })),
       strips: tracks.map((t) => ({
         short: t.short,
         flags: t.values.slice(skip).map((_, i) => changeAt(t.values, i + skip) < -1e-6),
       })),
       events: state.events,
+    });
+
+    if (!shownRegions.length) return;
+    const nets = shownRegions.map((r) => {
+      const net = r.entering.map((v, i) => v - r.leaving[i]);
+      return smooth(net.slice(Math.max(0, skip - LAG)), LAG).slice(skip ? Math.min(skip, LAG) : 0);
+    });
+    const limit = roundUp(nets.flat().reduce((a, b) => (Number.isFinite(b) ? Math.max(a, Math.abs(b)) : a), 0));
+    flowChart.set({
+      from: state.first + skip,
+      min: -limit,
+      max: limit,
+      series: shownRegions.map((r, i) => ({ name: `Region ${r.name}`, short: r.name, colour: paint(r), values: nets[i] })),
+      events: state.events,
+      format: (v) => signed(v, 2),
+      tick: (v) => (v ? signed(v, limit < 4 ? 1 : 0) : '0'),
     });
   }
 
@@ -529,12 +756,16 @@ export function createBoard() {
     if (drag && drag.tool === 'region' && finished) {
       const [x0, y0, x1, y1] = corners(drag);
       if (x1 - x0 < 2 || y1 - y0 < 2) $('readout').textContent = 'Drag across at least 3 × 3 cells to make a region.';
-      else if (!addRegion(rectangle(x0, y0, x1, y1, state.life.width), false)) {
-        $('readout').textContent = 'All six regions are in use. Remove one first.';
-      } else {
-        state.pointer = null;
+      else {
+        const problem = addRegion(rectangle(x0, y0, x1, y1, state.life.width));
         refresh();
         listRegions();
+        // Show the level that the new region was added to.
+        if (!problem) {
+          state.focus = state.regions[state.regions.length - 1].parent;
+          listRegions();
+        }
+        $('region-message').textContent = problem || '';
       }
     }
     drawBoard();
@@ -573,6 +804,7 @@ export function createBoard() {
       state.life.setRule(currentRule());
       state.change.reset();
       state.storage.reset();
+      state.transfer.reset();
       $('rule-error').textContent = '';
     } catch (error) {
       $('rule-error').textContent = error.message;
@@ -616,7 +848,7 @@ export function createBoard() {
     setPlaying(false);
     leaveOpenedRun();
     state.life.cells.fill(0);
-    state.regions = state.regions.filter((r) => !r.found);
+    removeRegions((r) => r.found);
     beginHistory();
     listRegions();
     render();
@@ -626,13 +858,15 @@ export function createBoard() {
     render();
   };
   $('mark').onchange = render;
+  $('quantity').onchange = render;
+  $('arrows').onchange = render;
 
   // A different measure can't be compared with earlier values, so history restarts.
   const remeasure = () => {
     const { generation } = state.life;
     state.global = [];
     state.first = generation;
-    for (const region of state.regions) region.values = [];
+    clearSeries();
     state.change.reset();
     state.storage.reset();
     record();
@@ -642,13 +876,27 @@ export function createBoard() {
   $('radius').onchange = remeasure;
 
   $('segment').onclick = () => {
-    findRegions(true);
+    const scope = state.focus;
+    const count = findRegions(scope, true);
     refresh();
     render();
+    if (!count) $('region-message').textContent = `Nothing to separate in ${scope ? `region ${scope.name}` : 'the board'}.`;
   };
-  $('segment-method').onchange = () => { state.regions = state.regions.filter((r) => !r.found); listRegions(); render(); };
+  $('segment-method').onchange = () => {
+    removeRegions((r) => r.found);
+    listRegions();
+    render();
+  };
+  $('split-region').onclick = () => split(state.focus);
+  $('remove-region').onclick = () => {
+    const { focus } = state;
+    state.focus = focus.parent;
+    removeRegions((r) => r === focus);
+    listRegions();
+    render();
+  };
   $('clear-regions').onclick = () => {
-    state.regions = [];
+    removeRegions(() => true);
     listRegions();
     render();
   };
@@ -658,10 +906,10 @@ export function createBoard() {
     };
   }
   $('export-timeline').onclick = () => {
-    const rows = [['generation', 'whole_board', ...state.regions.map((r) => `region_${r.name}`)]];
+    const rows = [['generation', 'whole_board_entropy', ...inOrder().flatMap((r) => ['entropy', 'inflow_bits', 'outflow_bits'].map((n) => `region_${r.name}_${n}`))]];
     state.global.forEach((value, i) => {
-      const cell = (v) => (v >= 0 ? v.toFixed(5) : '');
-      rows.push([state.first + i, cell(value), ...state.regions.map((r) => cell(r.values[i]))]);
+      const cell = (v) => (Number.isFinite(v) ? v.toFixed(5) : '');
+      rows.push([state.first + i, cell(value), ...inOrder().flatMap((r) => SERIES.map((name) => cell(r[name][i])))]);
     });
     download('entropy-over-time.csv', rows);
   };

@@ -3,7 +3,7 @@
 import { PATTERNS } from './patterns.js';
 import { LAG } from './entropy.js';
 import { applyClicks, hasClicks, startingCells, summarise } from './experiment.js';
-import { LineChart, colours, diverging, download, hideTooltip, legend, onThemeChange, prepare, scale, showTooltip, signed, tiles } from './charts.js';
+import { LineChart, colours, diverging, download, hideTooltip, legend, onThemeChange, prepare, roundUp, scale, showTooltip, signed, tiles } from './charts.js';
 import { fillRules, number } from './board.js';
 
 const $ = (id) => document.getElementById(id);
@@ -12,6 +12,7 @@ const FULL = 0.4; // change in entropy that gets the strongest colour
 
 export function createLab({ threshold, openRun }) {
   const lines = new LineChart($('lab-lines'));
+  const flow = new LineChart($('lab-flow'));
   const falling = new LineChart($('lab-falling'));
   const map = $('lab-map');
   // Positions are fractions of the grid, so they survive a change of grid size.
@@ -211,8 +212,9 @@ export function createLab({ threshold, openRun }) {
     ];
     if (clicked) {
       list.push(
-        { label: 'Average effect of clicks', value: signed(s.effect), note: 'over the next 50 generations' },
+        { label: 'Effect of clicks on negentropy', value: signed(-s.effect), note: 'average over 50 generations' },
         { label: 'Runs where clicks lowered entropy', value: percent(s.lowered), note: 'compared with the untouched twin' },
+        { label: 'Effect of clicks on net flow', value: signed(s.netEffect, 2), note: s.netEffect < 0 ? 'bits per generation, outward' : 'bits per generation, inward' },
       );
     }
     tiles($('lab-tiles'), list);
@@ -220,10 +222,21 @@ export function createLab({ threshold, openRun }) {
     const events = clicked ? [{ at: config.clicks.generation, label: 'Clicks' }] : [];
     const series = [{ name: clicked ? 'Median with clicks' : 'Median', colour: c.s1, values: s.median }];
     if (clicked) series.push({ name: 'Median without clicks', colour: c.s2, values: s.untouched, dash: true });
+    const negative = $('lab-quantity').value === 'negentropy';
+    const turn = (values) => (negative ? values.map((v) => 1 - v) : values);
+    const band = { low: turn(negative ? s.high : s.low), high: turn(negative ? s.low : s.high), colour: c.s1 };
+    const shown = series.map((line) => ({ ...line, values: turn(line.values) }));
     let top = 0;
-    for (const v of s.high) top = Math.max(top, v);
-    lines.set({ from: 0, max: top > 0.6 ? 1 : top > 0.3 ? 0.6 : 0.4, series, events, band: { low: s.low, high: s.high, colour: c.s1 } });
+    for (const v of band.high) top = Math.max(top, v);
+    lines.set({ from: 0, max: top > 0.6 ? 1 : top > 0.3 ? 0.6 : 0.4, series: shown, events, band });
     legend($('lab-legend'), [...series, { name: 'Middle 80% of runs', colour: `color-mix(in srgb, ${c.s1} 25%, transparent)`, box: true }]);
+    const flows = [
+      { name: 'Flowing in', short: 'In', colour: c.s1, values: s.entering },
+      { name: 'Flowing out', short: 'Out', colour: c.s2, values: s.leaving },
+    ];
+    const most = [...s.entering, ...s.leaving].reduce((a, b) => (b > a ? b : a), 0);
+    flow.set({ from: 0, max: roundUp(most), events, series: flows, format: (v) => v.toFixed(2), tick: (v) => String(+v.toFixed(2)) });
+    legend($('lab-flow-legend'), flows);
     falling.set({
       from: 0, max: 1, events, format: percent, tick: percent,
       series: [{ name: 'of runs falling', colour: c.neg, values: s.falling }],
@@ -329,11 +342,12 @@ export function createLab({ threshold, openRun }) {
     });
   }
   $('lab-open').onclick = () => open(number('lab-open-run') - 1);
+  $('lab-quantity').onchange = show;
   $('lab-export').onclick = () => {
     const { config, summary: s } = result;
-    const table = [['generation', 'median', 'percentile_10', 'percentile_90', 'median_without_clicks', 'share_of_runs_falling']];
+    const table = [['generation', 'median', 'percentile_10', 'percentile_90', 'median_without_clicks', 'share_of_runs_falling', 'mean_inflow_bits', 'mean_outflow_bits']];
     for (let g = 0; g <= config.generations; g++) {
-      const values = [s.median, s.low, s.high, s.untouched, s.falling].map((v) => (Number.isNaN(v[g]) ? '' : v[g].toFixed(5)));
+      const values = [s.median, s.low, s.high, s.untouched, s.falling, s.entering, s.leaving].map((v) => (Number.isNaN(v[g]) ? '' : v[g].toFixed(5)));
       table.push([g, ...values]);
     }
     download('experiment.csv', table);

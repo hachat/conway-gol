@@ -6,7 +6,7 @@ export function colours() {
   const css = getComputedStyle(document.documentElement);
   const get = (name) => css.getPropertyValue(name).trim();
   theme = Object.fromEntries(['surface', 'ink', 'ink-2', 'grid', 'axis', 'accent', 'seq-low', 'seq-high',
-    'pos', 'mid', 'neg', 's1', 's2', 's3', 's4', 's5', 's6'].map((name) => [name, get(`--${name}`)]));
+    'pos', 'mid', 'neg', 'arrow', 's1', 's2', 's3', 's4', 's5', 's6'].map((name) => [name, get(`--${name}`)]));
   theme.regions = [1, 2, 3, 4, 5, 6].map((i) => theme[`s${i}`]);
   return theme;
 }
@@ -85,7 +85,7 @@ function niceStep(range, target) {
 /**
  * Line chart with an optional band, event lines and a strip of negative marks.
  * data: { from, series: [{ name, short, colour, values, dash }], band: { low, high, colour },
- *         events: [{ at, label }], strips: [{ short, flags }], max, format }
+ *         events: [{ at, label }], strips: [{ short, flags }], min, max, format }
  */
 export class LineChart {
   constructor(canvas) {
@@ -118,18 +118,19 @@ export class LineChart {
     const { from, series, band, events = [], strips = [], format = (v) => v.toFixed(3) } = data;
     const count = Math.max(...series.map((s) => s.values.length));
     const stripHeight = strips.length ? strips.length * 12 + 6 : 0;
-    const box = { left: 44, right: width - 34, top: 18, bottom: height - 36 - stripHeight };
+    const names = [...series, ...strips].map((s) => (s.short ? ctx.measureText(s.short).width : 0));
+    const box = { left: 44, right: width - Math.max(34, ...names.map((w) => w + 10)), top: 18, bottom: height - 36 - stripHeight };
     const last = Math.max(1, count - 1);
-    const max = data.max;
+    const { min = 0, max } = data;
     const X = (i) => box.left + (i / last) * (box.right - box.left);
-    const Y = (v) => box.bottom - (v / max) * (box.bottom - box.top);
+    const Y = (v) => box.bottom - ((v - min) / (max - min)) * (box.bottom - box.top);
 
     ctx.lineWidth = 1;
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'right';
     for (let k = 0; k <= 4; k++) {
-      const v = (max * k) / 4;
-      ctx.strokeStyle = k ? c.grid : c.axis;
+      const v = min + ((max - min) * k) / 4;
+      ctx.strokeStyle = v ? c.grid : c.axis;
       ctx.beginPath();
       ctx.moveTo(box.left, Math.round(Y(v)) + 0.5);
       ctx.lineTo(box.right, Math.round(Y(v)) + 0.5);
@@ -193,7 +194,7 @@ export class LineChart {
     const used = [];
     for (const s of series) {
       const v = s.values[s.values.length - 1];
-      if (!s.short || !(v >= 0) || used.some((y) => Math.abs(y - Y(v)) < 13)) continue;
+      if (!s.short || !Number.isFinite(v) || used.some((y) => Math.abs(y - Y(v)) < 13)) continue;
       used.push(Y(v));
       ctx.fillStyle = c.ink;
       ctx.fillText(s.short, box.right + 6, Y(v));
@@ -224,11 +225,32 @@ export class LineChart {
     ctx.moveTo(Math.round(X(i)) + 0.5, box.top);
     ctx.lineTo(Math.round(X(i)) + 0.5, box.bottom + stripHeight);
     ctx.stroke();
-    const rows = series.filter((s) => s.values[i] >= 0)
+    const rows = series.filter((s) => Number.isFinite(s.values[i]))
       .map((s) => ({ name: s.name, value: format(s.values[i]), colour: s.colour }));
     if (band) rows.push({ name: 'middle 80% of runs', value: `${format(band.low[i])} to ${format(band.high[i])}` });
     showTooltip(this.pointer, `Generation ${from + i}`, rows);
   }
+}
+
+/** The smallest round number that is at least `value`. */
+export function roundUp(value) {
+  if (!(value > 0)) return 1;
+  const power = 10 ** Math.floor(Math.log10(value));
+  return [1, 2, 4, 6, 8, 10].map((m) => m * power).find((s) => s >= value);
+}
+
+/** Mean of each value and the ones before it, up to `span` of them. */
+export function smooth(values, span) {
+  return Array.from(values, (_, i) => {
+    let sum = 0;
+    let count = 0;
+    for (let j = Math.max(0, i - span + 1); j <= i; j++) {
+      if (!Number.isFinite(values[j])) continue;
+      sum += values[j];
+      count++;
+    }
+    return count ? sum / count : NaN;
+  });
 }
 
 export function legend(element, items) {

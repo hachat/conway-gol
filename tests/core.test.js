@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Life, RULES, makeRandom, parseRule, scatter } from '../js/engine.js';
 import { PATTERNS, decode, fillSoup, orient, stamp } from '../js/patterns.js';
-import { ChangeMap, InformationStorage, LAG, blockCodes, entropy, entropyMap } from '../js/entropy.js';
-import { matchRegions, rectangle, segmentClusters, segmentEntropy } from '../js/segment.js';
+import { ChangeMap, InformationStorage, LAG, blockCodes, entropy, entropyMap, negentropy } from '../js/entropy.js';
+import { maskOf, matchRegions, nest, quarters, rectangle, segmentClusters, segmentEntropy } from '../js/segment.js';
+import { HISTORY, TransferEntropy, boundaryFlow, boundaryOf } from '../js/flow.js';
 import { simulateRun, startingCells, summarise } from '../js/experiment.js';
 
 const load = (id, w, h, rule) => {
@@ -175,4 +176,119 @@ test('every start mode works and the summary is consistent', () => {
     assert.ok(Number.isNaN(s.falling[LAG - 1]) && s.falling[LAG] >= 0);
     assert.ok(s.lowered >= 0 && s.lowered <= 1);
   }
+});
+
+test('negentropy is order below the maximum, split into two parts', () => {
+  const n = 64;
+  const cells = new Uint8Array(n * n);
+  const measure = (block, area) => negentropy(blockCodes(cells, n, n, block), block, area);
+  assert.deepEqual(measure(2), { total: 1, density: 1, arrangement: 0 });
+  for (let i = 0; i < cells.length; i++) cells[i] = i & 1; // stripes: half alive, fully arranged
+  near(measure(2).density, 0);
+  near(measure(2).arrangement, 0.75);
+  near(measure(1).arrangement, 0);
+  fillSoup(cells, n, n, 'soup', 0.3, makeRandom(6));
+  const area = rectangle(5, 5, 40, 30, n);
+  const { total, density, arrangement } = measure(2, area);
+  near(total, 1 - entropy(blockCodes(cells, n, n, 2), 2, area));
+  near(total, density + arrangement);
+  assert.ok(arrangement < 0.02);
+});
+
+test('boundary lists both sides of an edge, and the whole board has none', () => {
+  const b = boundaryOf(rectangle(3, 3, 6, 6, 20), 20, 20);
+  assert.equal(b.inside.length, 12);
+  assert.equal(b.outside.length, 20);
+  assert.equal(boundaryOf(rectangle(0, 0, 19, 19, 20), 20, 20).inside.length, 0);
+});
+
+test('transfer entropy matches a direct count over neighbour pairs', () => {
+  const [w, h] = [40, 30];
+  const life = new Life(w, h);
+  fillSoup(life.cells, w, h, 'soup', 0.35, makeRandom(8));
+  const transfer = new TransferEntropy(w, h);
+  const frames = [life.cells.slice()];
+  for (let g = 0; g < HISTORY; g++) {
+    life.step();
+    transfer.counts.fill(0); // count the last step alone
+    transfer.observe(life.next, life.cells);
+    frames.push(life.cells.slice());
+  }
+  const before = frames[HISTORY - 1];
+  const tally = new Map();
+  const add = (key) => tally.set(key, (tally.get(key) || 0) + 1);
+  const pairs = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    if (!dx && !dy) continue;
+    const i = y * w + x;
+    const j = ((y + dy + h) % h) * w + ((x + dx + w) % w);
+    const past = frames.slice(0, HISTORY).map((f) => f[i]).join('');
+    const pair = { i, j, past, source: before[j], next: life.cells[i] };
+    pairs.push(pair);
+    add(past);
+    add(`${past}|${pair.source}`);
+    add(`${past}>${pair.next}`);
+    add(`${past}|${pair.source}>${pair.next}`);
+  }
+  const area = rectangle(5, 5, 20, 18, w);
+  const member = maskOf(area, w * h);
+  const expected = { entering: 0, leaving: 0 };
+  for (const { i, j, past, source, next } of pairs) {
+    if (member[i] === member[j]) continue;
+    const bits = Math.log2((tally.get(`${past}|${source}>${next}`) / tally.get(`${past}|${source}`))
+      / (tally.get(`${past}>${next}`) / tally.get(past)));
+    expected[member[i] ? 'entering' : 'leaving'] += bits;
+  }
+  const flow = boundaryFlow(transfer, boundaryOf(area, w, h));
+  near(flow.entering, expected.entering, 1e-3);
+  near(flow.leaving, expected.leaving, 1e-3);
+});
+
+test('net flow follows a glider into a region and out of it, in every direction', () => {
+  const [w, h] = [60, 60];
+  for (let turns = 0; turns < 4; turns++) {
+    const life = new Life(w, h);
+    const glider = orient(decode(PATTERNS.find((p) => p.id === 'glider').rle), turns, false);
+    const start = [[10, 10], [49, 10], [49, 49], [10, 49]][turns];
+    stamp(life.cells, w, h, glider, ...start);
+    const boundary = boundaryOf(rectangle(20, 20, 39, 39, w), w, h);
+    const transfer = new TransferEntropy(w, h);
+    const net = (to) => {
+      let sum = 0;
+      while (life.generation < to) {
+        life.step();
+        transfer.observe(life.next, life.cells);
+        const flow = boundaryFlow(transfer, boundary);
+        if (flow) sum += flow.entering - flow.leaving;
+      }
+      return sum;
+    };
+    const parts = [net(24), net(64), net(90), net(150)];
+    assert.ok(parts[1] > 20 && parts[3] < -20, parts.join(' '));
+    assert.ok(Math.abs(parts[0]) < 2 && Math.abs(parts[2]) < 2, parts.join(' '));
+  }
+});
+
+test('regions nest by containment, and overlapping ones do not', () => {
+  const make = (...box) => {
+    const indices = rectangle(...box, 40);
+    return { indices, member: maskOf(indices, 1600) };
+  };
+  const [inner, middle, outer, crossing] = [make(5, 5, 8, 8), make(4, 4, 12, 12), make(2, 2, 20, 20), make(10, 10, 30, 30)];
+  const twin = make(5, 5, 8, 8);
+  nest([inner, middle, outer, crossing, twin]);
+  assert.equal(inner.parent, middle);
+  assert.equal(middle.parent, outer);
+  assert.equal(outer.parent, null);
+  assert.equal(crossing.parent, null);
+  assert.equal(twin.parent, inner);
+  assert.equal(inner.depth, 2);
+});
+
+test('quarters cover a region exactly once', () => {
+  const area = rectangle(3, 4, 13, 17, 40);
+  const parts = quarters(area, 40);
+  assert.equal(parts.length, 4);
+  assert.deepEqual(parts.flatMap((p) => [...p]).sort((a, b) => a - b), [...area]);
+  assert.equal(quarters(rectangle(0, 0, 2, 2, 40), 40).length, 0);
 });
