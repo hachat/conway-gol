@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Game of Life entropy lab</title>
+<meta name="description" content="Run Conway's Game of Life and similar rules, measure global and local entropy, and test thousands of starting conditions.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 3 3'%3E%3Cpath fill='%23257de0' d='M1 0h1v1H1zM2 1h1v1H2zM0 2h3v1H0z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<header class="top">
+  <h1>Game of Life entropy lab</h1>
+  <div class="tabs" role="tablist" aria-label="View">
+    <button role="tab" id="tab-board" aria-controls="view-board" aria-selected="true">Board</button>
+    <button role="tab" id="tab-lab" aria-controls="view-lab" aria-selected="false" tabindex="-1">Experiments</button>
+  </div>
+</header>
+
+<main id="view-board" role="tabpanel" aria-labelledby="tab-board">
+  <div class="workspace">
+    <section class="stage" aria-label="Board">
+      <div class="bar">
+        <button id="play" class="primary">Play</button>
+        <button id="step">Step</button>
+        <button id="restart">Restart</button>
+        <button id="clear">Clear</button>
+        <label class="inline">Speed <input id="speed" type="range" min="1" max="60" value="15"><output id="speed-out"></output></label>
+      </div>
+      <div class="bar" role="radiogroup" aria-label="What a click does">
+        <span class="bar-label">Click to</span>
+        <label class="chip"><input type="radio" name="tool" value="scatter" checked><span>Add random points</span></label>
+        <label class="chip"><input type="radio" name="tool" value="draw"><span>Draw cells</span></label>
+        <label class="chip"><input type="radio" name="tool" value="stamp"><span>Place pattern</span></label>
+        <label class="chip"><input type="radio" name="tool" value="region"><span>Drag a region</span></label>
+        <span class="tool-options" data-tool="scatter">
+          <label class="inline">Points <input id="scatter-count" type="number" min="1" max="500" value="25"></label>
+          <label class="inline">Radius <input id="scatter-radius" type="number" min="1" max="30" value="6"></label>
+        </span>
+        <span class="tool-options" data-tool="stamp" hidden>
+          <label class="inline">Pattern <select id="stamp-pattern"></select></label>
+        </span>
+      </div>
+      <canvas id="board" aria-label="Game of Life grid"></canvas>
+      <div class="under-board">
+        <p id="readout">Point at a cell to read its values. Edges wrap around.</p>
+        <div id="scale" class="scale"></div>
+      </div>
+    </section>
+
+    <aside class="controls" aria-label="Settings">
+      <fieldset>
+        <legend>Setup</legend>
+        <label>Rule <select id="rule"></select></label>
+        <label id="custom-rule-row" hidden>Custom rule <input id="custom-rule" type="text" value="B3/S23" spellcheck="false" autocomplete="off"></label>
+        <p id="rule-error" class="error" role="alert"></p>
+        <label>Starting condition <select id="start"></select></label>
+        <label id="density-row">Live cells at start <span class="pair"><input id="density" type="range" min="2" max="80" value="25"><output id="density-out"></output></span></label>
+        <label>Grid <select id="grid"><option value="96x60">96 × 60</option><option value="160x100" selected>160 × 100</option><option value="240x150">240 × 150</option></select></label>
+      </fieldset>
+      <fieldset>
+        <legend>Entropy</legend>
+        <label>Colour the board by <select id="overlay">
+          <option value="none">Nothing</option>
+          <option value="entropy" selected>Local entropy</option>
+          <option value="change">Change in local entropy</option>
+          <option value="storage">Information storage</option>
+        </select></label>
+        <label>Outline negative areas <select id="mark">
+          <option value="change" selected>Where entropy is falling</option>
+          <option value="storage">Where storage is negative</option>
+          <option value="none">Off</option>
+        </select></label>
+        <label>Ignore falls smaller than <span class="pair"><input id="threshold" type="range" min="0" max="0.3" step="0.01" value="0.05"><output id="threshold-out"></output></span></label>
+        <label>Measure <select id="block"><option value="2" selected>2 × 2 blocks (arrangement)</option><option value="1">Single cells (density)</option></select></label>
+        <label>Local window <select id="radius"><option value="3">7 × 7</option><option value="4" selected>9 × 9</option><option value="6">13 × 13</option><option value="8">17 × 17</option></select></label>
+      </fieldset>
+      <fieldset>
+        <legend>Regions</legend>
+        <label>Find regions by <select id="segment-method"><option value="clusters">Clusters of live cells</option><option value="entropy">High local entropy</option></select></label>
+        <div class="bar"><button id="segment">Find regions</button><button id="clear-regions">Remove all</button></div>
+        <label class="check"><input id="follow" type="checkbox"> Follow found regions as they move</label>
+        <ul id="regions"></ul>
+      </fieldset>
+    </aside>
+    <section class="results" aria-label="Metrics">
+      <div class="tiles" id="tiles"></div>
+      <figure class="card">
+        <figcaption>
+          <h2>Entropy over time</h2>
+          <p>Bits per cell. Red bars show when entropy was lower than 12 generations earlier.</p>
+        </figcaption>
+        <div class="legend" id="timeline-legend"></div>
+        <canvas id="timeline" class="chart" role="img" aria-label="Entropy over time for the whole board and each region"></canvas>
+        <div class="bar"><button id="export-timeline">Download CSV</button></div>
+      </figure>
+    </section>
+  </div>
+</main>
+
+<main id="view-lab" role="tabpanel" aria-labelledby="tab-lab" hidden>
+  <div class="workspace lab">
+    <form class="controls wide" id="lab-form" aria-label="Experiment settings">
+      <fieldset>
+        <legend>Runs</legend>
+        <label>Rule <select id="lab-rule"></select></label>
+        <label>Starting conditions <input id="lab-runs" type="number" min="10" max="5000" value="500"></label>
+        <label>Generations per run <input id="lab-generations" type="number" min="50" max="1000" value="300"></label>
+        <label>Grid <select id="lab-size"><option value="48">48 × 48</option><option value="64" selected>64 × 64</option><option value="96">96 × 96</option></select></label>
+        <label>Seed <input id="lab-seed" type="number" min="0" max="999999" value="1"></label>
+      </fieldset>
+      <fieldset>
+        <legend>How each run starts</legend>
+        <label>Method <select id="lab-mode">
+          <option value="soup">Random, same density</option>
+          <option value="varied">Random, density varies by run</option>
+          <option value="patterns">Chosen patterns, random places</option>
+        </select></label>
+        <div data-mode="soup"><label>Live cells (%) <input id="lab-density" type="number" min="1" max="95" value="30"></label></div>
+        <div data-mode="varied" hidden>
+          <label>Lowest live cells (%) <input id="lab-min" type="number" min="1" max="95" value="5"></label>
+          <label>Highest live cells (%) <input id="lab-max" type="number" min="1" max="95" value="60"></label>
+        </div>
+        <div data-mode="patterns" hidden>
+          <label>Patterns per run <input id="lab-copies" type="number" min="1" max="60" value="8"></label>
+          <div id="lab-patterns" class="checks" role="group" aria-label="Patterns to choose from"></div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Your clicks</legend>
+        <p class="hint">Click the map to add random points there. Drag to move the measured region.</p>
+        <canvas id="lab-map" aria-label="Experiment map"></canvas>
+        <label>Points per click <input id="lab-points" type="number" min="1" max="500" value="25"></label>
+        <label>Radius <input id="lab-radius" type="number" min="1" max="20" value="6"></label>
+        <label>Add them at generation <input id="lab-when" type="number" min="1" max="999" value="150"></label>
+        <button type="button" id="lab-clear-clicks">Remove clicks</button>
+      </fieldset>
+      <div class="run-row">
+        <button class="primary" id="lab-run">Run experiment</button>
+        <progress id="lab-progress" max="1" value="0" hidden></progress>
+        <p id="lab-status" role="status"></p>
+      </div>
+    </form>
+
+    <section class="results" aria-label="Experiment results">
+      <p id="lab-empty" class="empty">Run the experiment to see how entropy in the measured region evolves across all the starting conditions.</p>
+      <div id="lab-results" hidden>
+        <div class="tiles" id="lab-tiles"></div>
+        <figure class="card">
+          <figcaption><h2>Local entropy across all runs</h2><p>Bits per cell inside the measured region. The band holds the middle 80% of runs.</p></figcaption>
+          <div class="legend" id="lab-legend"></div>
+          <canvas id="lab-lines" class="chart" role="img" aria-label="Median local entropy across runs"></canvas>
+        </figure>
+        <figure class="card">
+          <figcaption><h2>Runs where entropy is falling</h2><p>Share of runs whose local entropy is lower than 12 generations earlier by more than the threshold set on the Board tab.</p></figcaption>
+          <canvas id="lab-falling" class="chart short" role="img" aria-label="Share of runs with falling entropy"></canvas>
+        </figure>
+        <figure class="card">
+          <figcaption><h2>Change in entropy, run by run</h2><p id="lab-heat-note"></p></figcaption>
+          <canvas id="lab-heat" class="chart tall" role="img" aria-label="Change in entropy for each run and generation"></canvas>
+          <div class="scale" id="lab-scale"></div>
+          <div class="bar"><label class="inline">Run number <input id="lab-open-run" type="number" min="1" value="1"></label><button id="lab-open">Open on the board</button><button id="lab-export">Download CSV</button></div>
+        </figure>
+      </div>
+    </section>
+  </div>
+</main>
+
+<footer>
+  <details>
+    <summary>What the entropy numbers mean</summary>
+    <p>Shannon entropy measures how varied the cells are. 0 means every block looks the same, and 1 means all blocks are equally likely. It can't be below zero, so this page marks two related quantities that can.</p>
+    <p><strong>Change in entropy</strong> compares each place with itself 12 generations earlier. It is negative where the pattern is becoming more ordered.</p>
+    <p><strong>Information storage</strong> asks how well a cell's last four states predict its next one. It is negative where that past was misleading, which often happens at the edges of moving patterns. It follows <a href="https://arxiv.org/abs/0811.2690">Lizier, Prokopenko and Zomaya</a>.</p>
+    <p>Small regions read slightly low, because a few cells can't show all 16 kinds of 2 × 2 block evenly. When a followed region changes shape, that also changes its entropy.</p>
+  </details>
+</footer>
+<div id="tooltip" role="presentation" hidden></div>
+</body>
+</html>
